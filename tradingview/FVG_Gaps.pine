@@ -1,0 +1,555 @@
+// FVG Gaps - TradingView version of the FVG test 1 rules (same rules as the MT5 indicator FVG_Gaps v1.32)
+// Use on a 15-minute chart. Draws only; it never trades.
+//  - every 3-candle gap inside its dealing range, for 20 days, with its stage V1 / V2 / V3
+//  - test history: each close through the gap and retest, with how it ended
+//  - levels, with exact prices, for the gap you select with Reset points (or live gaps): main and inner range, nearby low/high,
+//    first target, refreshed first target, next target, stop level and next entry
+// OANDA data has no spread, so a fixed spread is used for the buffered stop.
+//@version=5
+indicator("FVG Gaps (test 1 rules)", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500, max_bars_back=5000)
+
+lifeDays   = input.int(20, "Gap life, calendar days", minval=1)
+nEH        = input.int(192, "Bars searched back for the external high")
+pivK       = input.int(16, "Swing strength for the external low")
+bmMax      = input.float(0.2, "Validation-1-only gaps: max break margin (ATR14)")
+erCut      = input.float(0.0458, "Consolidation cut for tests (24h efficiency ratio)")
+sprd       = input.float(0.30, "Spread used for the stop buffer (price units)")
+showIdle   = input.bool(false, "Show validation-1 gaps that are not traded")
+testDays   = input.int(5, "Show tests from the last this many days")
+levelsMode = input.string("Gap I click", "Levels", options=["Gap I click", "Live gaps", "Nearest live gap", "None"])
+pickT      = input.time(timestamp("2026-12-01T00:00"), "Gap to show: click on or near its box", confirm=true, inline="pick")
+pickP      = input.price(0.0, "", confirm=true, inline="pick")
+nBars      = input.int(4500, "15-minute bars used", minval=2600, maxval=4900)
+cBear1 = input.color(color.new(#f0a0a0, 70), "Bearish V1")
+cBear2 = input.color(color.new(#e07070, 60), "Bearish V2")
+cBear3 = input.color(color.new(#c83c3c, 50), "Bearish V3")
+cBull1 = input.color(color.new(#a0d8a0, 70), "Bullish V1")
+cBull2 = input.color(color.new(#70c070, 60), "Bullish V2")
+cBull3 = input.color(color.new(#3ca03c, 50), "Bullish V3")
+cIdle  = input.color(color.new(#bdbdbd, 75), "Not traded")
+mBear1 = input.color(#b71c1c, "Bearish V1 mark")
+mBear2 = input.color(#b71c1c, "Bearish V2 mark")
+mBear3 = input.color(#b71c1c, "Bearish V3 mark")
+mBull1 = input.color(#1b5e20, "Bullish V1 mark")
+mBull2 = input.color(#1b5e20, "Bullish V2 mark")
+mBull3 = input.color(#1b5e20, "Bullish V3 mark")
+cPick  = input.color(color.blue, "Picked gap outline")
+namePos = input.string("Left", "Level names", options=["Left", "Center", "Right"])
+
+type Gap
+    int f
+    int side
+    float zlo
+    float zhi
+    int stage
+    int t1
+    int t2
+    int t3
+    string tip
+    int from0
+    float rHi
+    float rLo
+    float nl
+    float fx
+    float stp
+    float edge
+    float tgt
+    float nxt
+    int mode
+    int tEnd
+    bool live
+    int nt
+    int nTar
+    int nStp
+    int nCls
+    box bx
+
+type Test
+    int g
+    int ti
+    float edge
+    int tj
+    float xp
+    color c
+    int d
+    string tip
+
+const string TZ = "America/New_York"
+
+var box[]   gBoxes  = array.new_box()
+var line[]  gLines  = array.new_line()
+var label[] gLabels = array.new_label()
+var table   panel   = table.new(position.bottom_center, 1, 10, bgcolor=color.new(color.white, 0))
+var int     lastDone = na
+var float[] lvUsed  = array.new_float()
+var float pRH = na
+var float pRL = na
+var float pNL = na
+var float pFT = na
+var float pST = na
+var float pNE = na
+var float pNT = na
+var float pRF = na
+var float pIH = na
+var float pIL = na
+
+// ---------- price arrays, index 0 = oldest
+var float[] H  = array.new_float()
+var float[] L  = array.new_float()
+var float[] C  = array.new_float()
+var int[]   T  = array.new_int()
+
+hh(int k, int s) => s == -1 ? array.get(H, k) : -array.get(L, k)
+ll(int k, int s) => s == -1 ? array.get(L, k) : -array.get(H, k)
+cc(int k, int s) => s == -1 ? array.get(C, k) : -array.get(C, k)
+etMin(int t) => hour(t, TZ) * 60 + minute(t, TZ)
+etDay(int t) => year(t, TZ) * 10000 + month(t, TZ) * 100 + dayofmonth(t, TZ)
+noTrade(int t) =>
+    m = etMin(t)
+    m >= 15 * 60 + 58 and m < 18 * 60
+fmt(float v) => str.tostring(v, format.mintick)
+etStr(int t) => str.format_time(t, "yyyy-MM-dd HH:mm", TZ) + " ET"
+
+// mode 0: HH>=lvl  1: LL<lvl  2: CC>lvl  3: LL<=lvl  4: HH>lvl  5: CC<lvl
+firstIdx(int kFrom, int kTo, int s, int mode, float lvl) =>
+    int res = -1
+    if kFrom < kTo
+        for k = kFrom to kTo - 1
+            bool hit = mode == 0 ? hh(k, s) >= lvl : mode == 1 ? ll(k, s) < lvl : mode == 2 ? cc(k, s) > lvl : mode == 3 ? ll(k, s) <= lvl : mode == 4 ? hh(k, s) > lvl : cc(k, s) < lvl
+            if hit
+                res := k
+                break
+    res
+
+atr14(int k) =>
+    float sum = 0.0
+    for q = k - 13 to k
+        pc = array.get(C, q - 1)
+        sum += math.max(array.get(H, q) - array.get(L, q), math.max(math.abs(array.get(H, q) - pc), math.abs(array.get(L, q) - pc)))
+    sum / 14
+
+effRatio(int i) =>
+    float den = 0.0
+    for k = i - 95 to i
+        den += math.abs(array.get(C, k) - array.get(C, k - 1))
+    den > 0 ? math.abs(array.get(C, i) - array.get(C, i - 96)) / den : 0.0
+
+refreshedTp(int d, float edge, float fixedTp, int prevTest, int upto, float zlo, float zhi) =>
+    int kb = -1
+    if upto > prevTest
+        for k = prevTest + 1 to upto
+            if (d == 1 and array.get(C, k) < zlo) or (d == -1 and array.get(C, k) > zhi)
+                kb := k
+    float res = fixedTp
+    if kb >= 0
+        float ex = d == 1 ? array.get(H, prevTest) : array.get(L, prevTest)
+        for k = prevTest to kb
+            ex := d == 1 ? math.max(ex, array.get(H, k)) : math.min(ex, array.get(L, k))
+        if (ex - edge) * d > 0
+            res := ex
+    res
+
+// returns ok, stage, t1, t2, t3, tEH, tEL, EH, EL, VL1, NL (oriented prices)
+analyse(int f, int s, float zlo, float zhi, int e) =>
+    float gL = s == -1 ? zlo : -zhi
+    float gH = s == -1 ? zhi : -zlo
+    float ce = (gL + gH) / 2
+    int st = math.max(0, f - nEH)
+    int tEH = st
+    for k = st to f
+        if hh(k, s) > hh(tEH, s)
+            tEH := k
+    float eh = hh(tEH, s)
+    float el = na
+    int tEL = -1
+    int lowest = math.max(pivK, tEH - 2000)
+    if tEH - 1 > lowest
+        for j = tEH - 1 to lowest + 1
+            if j + pivK < f
+                float m = ll(j, s)
+                bool piv = true
+                for q = j - pivK to j + pivK
+                    if ll(q, s) < m
+                        piv := false
+                        break
+                if piv
+                    el := m
+                    tEL := j
+                    break
+    // external low broken before the gap formed: that range is finished, rebuild it from the low of the break
+    bool standing = not na(el)
+    while standing
+        int lo = tEH
+        for k = tEH to f
+            if ll(k, s) < ll(lo, s)
+                lo := k
+        if ll(lo, s) >= el
+            break
+        if lo >= f
+            standing := false
+            break
+        tEH := lo + 1
+        for k = lo + 1 to f
+            if hh(k, s) > hh(tEH, s)
+                tEH := k
+        tEL := lo
+        if tEH - 1 > lo
+            for j = tEH - 1 to lo + 1
+                if j + pivK < f
+                    bool pv = true
+                    for q = j - pivK to j + pivK
+                        if ll(q, s) < ll(j, s)
+                            pv := false
+                            break
+                    if pv
+                        tEL := j
+                        break
+        eh := hh(tEH, s)
+        el := ll(tEL, s)
+    bool ok = standing and gL > el and gH < eh
+    int stage = 0
+    int t1 = -1
+    int t2 = -1
+    int t3 = -1
+    float vl1 = na
+    float nl = na
+    int a = f + 1
+    if ok and a < e
+        int tr1 = firstIdx(a, e, s, 0, gL)
+        if tr1 > a
+            float nlv = ll(a, s)
+            for k = a to tr1 - 1
+                nlv := math.min(nlv, ll(k, s))
+            int tnl = firstIdx(tr1, e, s, 1, nlv)
+            int tup = firstIdx(tr1, e, s, 2, gH)
+            if tnl >= 0 and (tup < 0 or tup >= tnl)
+                int nxt = firstIdx(tnl + 1, e, s, 0, gL)
+                int zz = nxt >= 0 ? nxt : e
+                float v = ll(tnl, s)
+                for k = tnl to zz - 1
+                    v := math.min(v, ll(k, s))
+                stage := 1, t1 := tnl, vl1 := v, nl := nlv
+                int tab = firstIdx(tnl, e, s, 2, gH)
+                int trt = tab >= 0 ? firstIdx(tab + 1, e, s, 3, gH) : -1
+                bool clean = trt >= 0
+                if clean and trt > tab + 1
+                    for k = tab + 1 to trt - 1
+                        if hh(k, s) > eh
+                            clean := false
+                            break
+                if clean
+                    int teh = firstIdx(trt, e, s, 4, eh)
+                    int tfl = firstIdx(trt, e, s, 5, ce)
+                    if teh >= 0 and (tfl < 0 or tfl >= teh)
+                        int nx2 = firstIdx(teh + 1, e, s, 3, gH)
+                        int z2 = nx2 >= 0 ? nx2 : e
+                        float v2h = hh(teh, s)
+                        for k = teh to z2 - 1
+                            v2h := math.max(v2h, hh(k, s))
+                        stage := 2, t2 := teh
+                        if nx2 >= 0
+                            int tvl = firstIdx(nx2, e, s, 1, v)
+                            int tsp = firstIdx(nx2, e, s, 4, v2h)
+                            if tvl >= 0 and (tsp < 0 or tvl < tsp)
+                                stage := 3, t3 := tvl
+    [ok, stage, t1, t2, t3, tEH, tEL, eh, el, vl1, nl]
+
+clearAll() =>
+    for b in gBoxes
+        box.delete(b)
+    for l in gLines
+        line.delete(l)
+    for lb in gLabels
+        label.delete(lb)
+    array.clear(gBoxes), array.clear(gLines), array.clear(gLabels)
+
+seg(int t1, float p1, int t2, float p2, color c, string st, int w) =>
+    array.push(gLines, line.new(t1, p1, t2, p2, xloc=xloc.bar_time, color=c, style=st, width=w))
+
+level(int t1, int t2, float p, color c, string st, int w, string name) =>
+    if not na(p)
+        array.push(gLines, line.new(t1, p, t2, p, xloc=xloc.bar_time, color=c, style=st, width=w, extend=extend.right))
+        // name above the line at the left, center or right of the visible chart (never before the line starts)
+        int lf = na(chart.left_visible_bar_time) ? t1 : chart.left_visible_bar_time
+        int rt = na(chart.right_visible_bar_time) ? t2 : chart.right_visible_bar_time
+        int near = 0
+        for u in lvUsed
+            if math.abs(u - p) < p * 0.0015
+                near += 1
+        array.push(lvUsed, p)
+        int step = int((rt - lf) * 0.17 * near)
+        int x = namePos == "Right" ? rt - step : namePos == "Center" ? math.max(t1, lf + int((rt - lf) * 0.5)) + step : math.max(t1, lf) + step
+        string sty = namePos == "Right" ? label.style_label_lower_right : namePos == "Center" ? label.style_label_down : label.style_label_lower_left
+        array.push(gLabels, label.new(x, p, name + " (" + fmt(p) + ")", xloc=xloc.bar_time, style=sty, color=color.new(color.white, 100), textcolor=c, size=size.small))
+
+// next target: the high nearest to the test - closest unbroken 15m swing high above the entry (low below, for sells)
+nearestTarget(int d, float edge, int kFrom, int test) =>
+    float res = na
+    if test - 2 >= kFrom
+        float ext = d == 1 ? array.get(H, test - 1) : array.get(L, test - 1)
+        for j = test - 2 to kFrom
+            if d == 1
+                float h = array.get(H, j)
+                if h > array.get(H, j - 1) and h > array.get(H, j + 1) and h > edge and h >= ext and (na(res) or h < res)
+                    res := h
+                ext := math.max(ext, h)
+            else
+                float l = array.get(L, j)
+                if l < array.get(L, j - 1) and l < array.get(L, j + 1) and l < edge and l <= ext and (na(res) or l > res)
+                    res := l
+                ext := math.min(ext, l)
+    res
+
+// inner range (oriented prices): the last swing high still standing above the gap, then the last swing low before it that
+// still stands; both inside the main range. For buy gaps it is mirrored.
+innerRange(int f, int s, int from0) =>
+    float gL = s == -1 ? array.get(H, f) : -array.get(L, f)
+    float gH = s == -1 ? array.get(L, f - 2) : -array.get(H, f - 2)
+    int stop0 = math.max(pivK, from0)
+    int ih = -1
+    int il = -1
+    float mx = hh(f, s)
+    if f >= stop0
+        for j = f to stop0
+            if hh(j, s) >= mx
+                mx := hh(j, s)
+                if mx > gH
+                    bool top = true
+                    for q = j - pivK to j - 1
+                        if hh(q, s) > mx
+                            top := false
+                            break
+                    if top
+                        ih := j
+                        break
+    if ih - 1 >= stop0
+        float mn = ll(ih, s)
+        for k = ih to f
+            mn := math.min(mn, ll(k, s))
+        for j = ih - 1 to stop0
+            float v = ll(j, s)
+            if v <= mn and v < gL and j + pivK < f
+                bool piv = true
+                for q = j - pivK to j + pivK
+                    if ll(q, s) < v
+                        piv := false
+                        break
+                if piv
+                    il := j
+                    break
+            mn := math.min(mn, v)
+    bool found = ih >= 0 and il >= 0
+    float a = found ? hh(ih, s) : na
+    float b = found ? ll(il, s) : na
+    [s == -1 ? a : -b, s == -1 ? b : -a]
+
+drawLevels(int f, int t1, int endT, float iHi, float iLo, float rHi, float rLo, float nlv, float fx, float stp, float edge, float tgt, float nxt, int mode, bool bear) =>
+    array.clear(lvUsed)
+    int t0 = array.get(T, f - 2)
+    level(t0, endT, rHi, color.gray, line.style_dotted, 1, "Main range high")
+    level(t0, endT, rLo, color.gray, line.style_dotted, 1, "Main range low")
+    if iHi != rHi
+        level(t0, endT, iHi, #b26a00, line.style_dashed, 1, "Inner range high")
+    if iLo != rLo
+        level(t0, endT, iLo, #b26a00, line.style_dashed, 1, "Inner range low")
+    level(array.get(T, f), array.get(T, t1) + 900000, nlv, color.purple, line.style_dashed, 1, bear ? "Nearby low" : "Nearby high")
+    level(t0, endT, stp, color.red, line.style_dashed, 1, "Stop level, plus spread")
+    level(t0, endT, edge, color.blue, line.style_solid, 2, mode == 2 ? "Entry, test running" : mode == 1 ? "Next entry" : "Next entry, after a close back through")
+    level(array.get(T, t1), endT, fx, color.green, line.style_dotted, 1, "First target")
+    if tgt != fx
+        level(array.get(T, t1), endT, tgt, color.green, line.style_dashed, 1, "Refreshed first target")
+    level(t0, endT, nxt, color.teal, line.style_solid, 2, "Next target")
+
+markV(int k, string txt, bool below, color c, string tip) =>
+    array.push(gLabels, label.new(array.get(T, k), below ? array.get(L, k) : array.get(H, k), txt, xloc=xloc.bar_time, style=below ? label.style_label_up : label.style_label_down, color=c, textcolor=color.white, size=size.small, tooltip=tip))
+
+// V1 / V2 / V3 marks of one gap
+marksOf(Gap g) =>
+    bool bear = g.side == -1
+    markV(g.t1, "V1", bear, bear ? mBear1 : mBull1, g.tip)
+    if g.t2 >= 0
+        markV(g.t2, "V2", not bear, bear ? mBear2 : mBull2, g.tip)
+    if g.t3 >= 0
+        markV(g.t3, "V3", bear, bear ? mBear3 : mBull3, g.tip)
+
+
+if barstate.islast and timeframe.period != "15"
+    var label warn = label.new(bar_index, high, "FVG Gaps: use a 15-minute chart", style=label.style_label_down, color=color.orange)
+
+if barstate.islast and timeframe.period == "15" and (na(lastDone) or time != lastDone)
+    lastDone := time
+    clearAll()
+    // copy history into arrays (index 0 = oldest; the last element is the forming bar)
+    int n = math.min(nBars, bar_index + 1)
+    array.clear(H), array.clear(L), array.clear(C), array.clear(T)
+    for k = n - 1 to 0
+        array.push(H, high[k]), array.push(L, low[k]), array.push(C, close[k]), array.push(T, time[k])
+    int cur = n - 1
+    int last = n - 2
+    int lifeMs = lifeDays * 86400000
+    int nowT = array.get(T, cur) + 900000
+    int testCut = array.get(T, cur) - testDays * 86400000
+    float px = close
+    Gap[] gaps = array.new<Gap>()
+    Test[] tests = array.new<Test>()
+    int fStart = math.max(nEH + 2100, 2)
+    for f = fStart to last
+        if array.get(T, cur) - array.get(T, f) < lifeMs
+            int side = array.get(H, f) < array.get(L, f - 2) ? -1 : array.get(L, f) > array.get(H, f - 2) ? 1 : 0
+            if side != 0
+                float zlo = side == -1 ? array.get(H, f) : array.get(H, f - 2)
+                float zhi = side == -1 ? array.get(L, f - 2) : array.get(L, f)
+                [ok, stage, t1, t2, t3, tEH, tEL, eh, el, vl1, nl] = analyse(f, side, zlo, zhi, cur)
+                bool bmOk = false
+                if ok and stage >= 1
+                    float a14 = atr14(t1)
+                    bmOk := a14 > 0 and (nl - ll(t1, side)) / a14 <= bmMax
+                bool traded = stage >= 2 or (stage == 1 and bmOk)
+                if ok and stage >= 1 and (traded or showIdle)
+                    int d = side
+                    float edge = d == -1 ? zlo : zhi
+                    float c1 = d == -1 ? array.get(H, f - 2) : array.get(L, f - 2)
+                    float fixedTp = side == -1 ? vl1 : -vl1
+                    bool armed = false
+                    bool inTest = false
+                    int prevTest = t1
+                    int i = t1 + 1
+                    int lastExit = -1
+                    int lastDay = -1
+                    float runTp = na
+                    int nt = 0
+                    int nTar = 0
+                    int nStp = 0
+                    int nCls = 0
+                    while traded and i <= last
+                        if not armed
+                            bool through = d == -1 ? array.get(C, i) < edge : array.get(C, i) > edge
+                            bool prevOk = d == -1 ? array.get(C, i - 1) >= edge : array.get(C, i - 1) <= edge
+                            if through and prevOk
+                                armed := true
+                            i += 1
+                            continue
+                        bool touch = d == -1 ? array.get(H, i) >= edge and array.get(C, i - 1) < edge : array.get(L, i) <= edge and array.get(C, i - 1) > edge
+                        int ti = array.get(T, i)
+                        bool stageOk = bmOk or (t2 >= 0 and t2 < i)
+                        if not touch or noTrade(ti) or etDay(ti) == lastDay or effRatio(i - 1) < erCut or not stageOk
+                            i += 1
+                            continue
+                        if d == 1 and array.get(L, i) > edge - sprd
+                            i += 1
+                            continue
+                        float tpi = refreshedTp(d, edge, fixedTp, prevTest, i - 1, zlo, zhi)
+                        float sTrig = d == -1 ? c1 : c1 - sprd
+                        float tTrig = d == -1 ? tpi - sprd : tpi
+                        if (d == -1 and (c1 + sprd <= edge or tpi >= edge)) or (d == 1 and (c1 - sprd >= edge or tpi <= edge))
+                            i += 1
+                            continue
+                        int j = i
+                        int how = -1
+                        while j <= last
+                            bool hs = d == -1 ? array.get(H, j) >= sTrig : array.get(L, j) <= sTrig
+                            bool ht = d == -1 ? array.get(L, j) <= tTrig : array.get(H, j) >= tTrig
+                            int mj = etMin(array.get(T, j))
+                            if hs
+                                how := 0
+                                break
+                            if ht
+                                how := 1
+                                break
+                            if mj >= 15 * 60 + 45 and mj < 18 * 60
+                                how := 2
+                                break
+                            j += 1
+                        nt += 1
+                        nTar += how == 1 ? 1 : 0
+                        nStp += how == 0 ? 1 : 0
+                        nCls += how == 2 ? 1 : 0
+                        int jj = how >= 0 ? j : last
+                        color oc = how == 1 ? color.green : how == 0 ? color.red : how == 2 ? color.gray : color.blue
+                        string res = how == 1 ? "target" : how == 0 ? "stopped" : how == 2 ? "closed 15:58 ET" : "running"
+                        float stopPx = d == -1 ? c1 + sprd : c1 - sprd
+                        float xp = how == 1 ? tpi : how == 0 ? stopPx : array.get(C, jj)
+                        array.push(tests, Test.new(array.size(gaps), ti, edge, array.get(T, jj) + 900000, xp, oc, d, "Test " + str.tostring(nt) + ": " + (d == -1 ? "short " : "long ") + fmt(edge) + " at " + etStr(ti) + "\nTarget " + fmt(tpi) + (tpi == fixedTp ? " (first target)" : " (refreshed)") + "\nStop " + fmt(stopPx) + "\n" + res))
+                        lastDay := etDay(ti)
+                        prevTest := i
+                        armed := false
+                        if how < 0
+                            inTest := true
+                            runTp := tpi
+                            break
+                        lastExit := j
+                        i := j + 1
+                    // waiting for a retest only while price is still closed on the trade's side of the gap
+                    bool waiting = armed and (d == -1 ? array.get(C, last) < edge : array.get(C, last) > edge)
+                    bool live = traded and (waiting or inTest)
+                    int lifeEnd = array.get(T, f) + lifeMs
+                    int tEnd = live ? nowT : lastExit >= 0 ? array.get(T, lastExit) + 900000 : array.get(T, math.max(f, math.max(t1, math.max(t2, t3)))) + 900000
+                    tEnd := math.min(tEnd, lifeEnd)
+                    color bc = not traded ? cIdle : side == -1 ? (stage == 1 ? cBear1 : stage == 2 ? cBear2 : cBear3) : (stage == 1 ? cBull1 : stage == 2 ? cBull2 : cBull3)
+                    int mode = inTest ? 2 : waiting ? 1 : 0
+                    float tgt = inTest ? runTp : refreshedTp(d, edge, fixedTp, prevTest, last, zlo, zhi)
+                    float nxt = nearestTarget(d, edge, math.max(1, math.min(tEH, tEL)), inTest ? prevTest : cur)
+                    bool bear = side == -1
+                    float rHi = bear ? eh : -el
+                    float rLo = bear ? el : -eh
+                    float nlP = bear ? nl : -nl
+                    string tip = (bear ? "Bearish V" : "Bullish V") + str.tostring(stage) + (live ? ", live" : "") + "\nFormed " + etStr(array.get(T, f)) + "\nGap " + fmt(zlo) + " - " + fmt(zhi) + "\nMain range high " + fmt(rHi) + "\nMain range low " + fmt(rLo) + (bear ? "\nNearby low " : "\nNearby high ") + fmt(nlP) + "\nFirst target " + fmt(fixedTp) + "\nStop level " + fmt(c1) + ", plus spread\n" + (mode == 2 ? "Entry, test running " : mode == 1 ? "Next entry " : "Next entry, after a close back through ") + fmt(edge) + (tgt != fixedTp ? "\nRefreshed first target " + fmt(tgt) : "") + "\nNext target " + (na(nxt) ? "none" : fmt(nxt))
+                    box bx = box.new(array.get(T, f - 2), zhi, tEnd, zlo, xloc=xloc.bar_time, bgcolor=bc, border_color=color.new(bc, 0), border_width=1)
+                    array.push(gBoxes, bx)
+                    array.push(gaps, Gap.new(f, side, zlo, zhi, stage, t1, t2, t3, tip, math.min(tEH, tEL), rHi, rLo, nlP, fixedTp, c1, edge, tgt, nxt, mode, tEnd, live, nt, nTar, nStp, nCls, bx))
+                    if levelsMode == "Live gaps" and live
+                        marksOf(array.last(gaps))
+                        [iH, iL] = innerRange(f, side, math.min(tEH, tEL))
+                        drawLevels(f, t1, nowT, iH, iL, rHi, rLo, nlP, fixedTp, c1, edge, tgt, nxt, mode, bear)
+    // which gap to show: the drawn box at the picked point, or the closest one to it
+    int pick = -1
+    if array.size(gaps) > 0 and (levelsMode == "Gap I click" or levelsMode == "Nearest live gap")
+        bool byClick = levelsMode == "Gap I click"
+        bool okP = pickP > px * 0.5 and pickP < px * 1.5
+        float cp = byClick and okP ? pickP : px
+        float best = na
+        for k = 0 to array.size(gaps) - 1
+            Gap q = array.get(gaps, k)
+            if byClick or q.live  // live = waiting for a retest, or in a test now
+                float dp = math.max(0.0, math.max(q.zlo - cp, cp - q.zhi)) / (px * 0.001)
+                float db = byClick ? math.max(0, math.max(array.get(T, q.f - 2) - pickT, pickT - q.tEnd)) / 900000 / 4 : 0.0
+                float score = byClick ? dp + db + math.abs(cp - (q.zlo + q.zhi) / 2) / px : math.abs(px - q.edge)
+                if na(best) or score < best
+                    best := score
+                    pick := k
+    // tests: recent ones for every gap, all of them for the picked gap
+    if array.size(tests) > 0
+        for k = 0 to array.size(tests) - 1
+            Test x = array.get(tests, k)
+            if x.ti >= testCut or x.g == pick
+                array.push(gLabels, label.new(x.ti, x.edge, "", xloc=xloc.bar_time, style=x.d == -1 ? label.style_triangledown : label.style_triangleup, color=x.c, size=size.tiny, tooltip=x.tip))
+                seg(x.ti, x.edge, x.tj, x.xp, x.c, line.style_dotted, 1)
+    // levels for the picked gap, each drawn with its name and exact price
+    table.clear(panel, 0, 0, 0, 9)
+    pRH := na, pRL := na, pNL := na, pFT := na, pST := na, pNE := na, pNT := na, pRF := na, pIH := na, pIL := na
+    if pick >= 0
+        Gap g = array.get(gaps, pick)
+        box.set_border_color(g.bx, cPick)
+        box.set_border_width(g.bx, 2)
+        marksOf(g)
+        pRH := g.rHi, pRL := g.rLo, pNL := g.nl, pFT := g.fx, pST := g.stp, pNE := g.edge, pNT := g.nxt, pRF := g.tgt != g.fx ? g.tgt : na
+        [gIH, gIL] = innerRange(g.f, g.side, g.from0)
+        pIH := gIH != g.rHi ? gIH : na
+        pIL := gIL != g.rLo ? gIL : na
+        drawLevels(g.f, g.t1, g.live ? nowT : g.tEnd, gIH, gIL, g.rHi, g.rLo, g.nl, g.fx, g.stp, g.edge, g.tgt, g.nxt, g.mode, g.side == -1)
+        string status = (g.mode == 2 ? "Test running: entry " : g.mode == 1 ? "Waiting for a retest: entry " : "Needs a 15m close back through first: entry ") + fmt(g.edge) + ", next target " + (na(g.nxt) ? "none" : fmt(g.nxt)) + (g.tgt == g.fx ? ", first target " : ", refreshed first target ") + fmt(g.tgt)
+        table.cell(panel, 0, 0, (g.side == -1 ? "Bearish V" : "Bullish V") + str.tostring(g.stage) + ", formed " + etStr(array.get(T, g.f)) + ", gap " + fmt(g.zlo) + " - " + fmt(g.zhi), text_color=color.blue, text_halign=text.align_left, text_size=size.small)
+        table.cell(panel, 0, 1, status, text_color=color.blue, text_halign=text.align_left, text_size=size.small)
+        table.cell(panel, 0, 2, "Tests " + str.tostring(g.nt) + ": target " + str.tostring(g.nTar) + ", stopped " + str.tostring(g.nStp) + ", closed 15:58 ET " + str.tostring(g.nCls), text_color=color.gray, text_halign=text.align_left, text_size=size.small)
+
+// the chosen gap's levels also run across the chart with their values on the price scale
+plot(pRH, "Main range high", color.gray, show_last=1, trackprice=true)
+plot(pRL, "Main range low", color.gray, show_last=1, trackprice=true)
+plot(pNL, "Nearby low/high", color.purple, show_last=1, trackprice=true)
+plot(pFT, "First target", color.green, show_last=1, trackprice=true)
+plot(pST, "Stop level", color.red, show_last=1, trackprice=true)
+plot(pNE, "Next entry", color.blue, show_last=1, trackprice=true, linewidth=2)
+plot(pNT, "Next target", color.teal, show_last=1, trackprice=true, linewidth=2)
+plot(pRF, "Refreshed first target", color.green, show_last=1, trackprice=true)
+plot(pIH, "Inner range high", #b26a00, show_last=1, trackprice=true)
+plot(pIL, "Inner range low", #b26a00, show_last=1, trackprice=true)
